@@ -1,0 +1,237 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Gym Posture Demo — Hackathon</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body{font-family: Arial; margin:0; padding:10px; background:#0f172a; color:#e6eef8;}
+    #container{max-width:720px;margin:0 auto;}
+    video{width:100%; border-radius:12px;}
+    canvas{position:absolute; left:0; top:0; width:100%;}
+    .controls{display:flex; gap:8px; margin-top:8px;}
+    button{padding:10px;border-radius:8px;border:none;background:#06b6d4;color:#002; font-weight:700}
+    .card{background:#0b1220;padding:10px;border-radius:8px;margin-top:10px}
+    .big{font-size:20px;font-weight:700}
+  </style>
+</head>
+<body>
+<div id="container">
+  <h2>Gym Posture & Calories — Demo</h2>
+  <div style="position:relative;">
+    <video id="video" playsinline autoplay muted></video>
+    <canvas id="overlay"></canvas>
+  </div>
+
+  <div class="controls">
+    <button id="startBtn">Start</button>
+    <button id="stopBtn">Stop</button>
+    <input id="weight" type="number" placeholder="Weight kg (default 60)" style="padding:8px;border-radius:8px;border:none"/>
+    <button id="sendBtn">Send summary via WhatsApp</button>
+  </div>
+
+  <div class="card">
+    <div class="big">Reps: <span id="reps">0</span> &nbsp;|&nbsp; Good form: <span id="good">0</span> &nbsp;|&nbsp; Bad form: <span id="bad">0</span></div>
+    <div>Duration: <span id="sec">0</span> s &nbsp;|&nbsp; Est. Calories: <span id="cal">0</span> kcal</div>
+    <div id="msg" style="margin-top:8px;color:#9fd4ff"></div>
+  </div>
+</div>
+
+<!-- TensorFlow.js & pose-detection -->
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@3.21.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection"></script>
+<script>
+(async function(){
+  const video = document.getElementById('video');
+  const canvas = document.getElementById('overlay');
+  const ctx = canvas.getContext('2d');
+  let detector = null;
+  let rafId = null;
+  let running = false;
+
+  // State
+  let reps = 0, good = 0, bad = 0, seconds = 0, lastSquatState = 'up';
+  let squatStartTime = null;
+  const fpsInterval = 100; // ms
+  let lastFrameTime = 0;
+
+  // setup camera
+  async function setupCamera(){
+    const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:"environment"}, audio:false});
+    video.srcObject = stream;
+    await video.play();
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+  }
+
+  // utility: angle between 3 points
+  function angle(a,b,c){
+    const ab = {x: a.x - b.x, y: a.y - b.y};
+    const cb = {x: c.x - b.x, y: c.y - b.y};
+    const dot = ab.x*cb.x + ab.y*cb.y;
+    const mag = Math.sqrt((ab.x*ab.x+ab.y*ab.y)*(cb.x*cb.x+cb.y*cb.y));
+    if(!mag) return 0;
+    let ang = Math.acos(Math.min(Math.max(dot/mag, -1),1));
+    return ang * 180 / Math.PI;
+  }
+
+  // simple squat detector using hip-knee-ankle angle
+  function analyzePose(keypoints){
+    // find needed keypoints
+    const find = name => keypoints.find(k=>k.name===name) || keypoints.find(k=>k.part===name) || {x:0,y:0,score:0};
+    const leftHip = find('left_hip'), rightHip = find('right_hip');
+    const leftKnee = find('left_knee'), rightKnee = find('right_knee');
+    const leftAnkle = find('left_ankle'), rightAnkle = find('right_ankle');
+    const leftShoulder = find('left_shoulder'), rightShoulder = find('right_shoulder');
+
+    // choose stronger side (higher scores)
+    const hip = (leftHip.score||0) >= (rightHip.score||0) ? leftHip : rightHip;
+    const knee = (leftKnee.score||0) >= (rightKnee.score||0) ? leftKnee : rightKnee;
+    const ankle = (leftAnkle.score||0) >= (rightAnkle.score||0) ? leftAnkle : rightAnkle;
+    const shoulder = (leftShoulder.score||0) >= (rightShoulder.score||0) ? leftShoulder : rightShoulder;
+
+    const kneeAngle = angle(hip, knee, ankle); // small angle = deep squat (knee bend)
+    const backAngle = angle(shoulder, hip, knee); // large deviation -> bent over
+
+    // heuristics thresholds (tune these)
+    const isDown = kneeAngle < 100; // below 100 deg -> knee bent => down
+    const backOk = backAngle > 30 && backAngle < 120; // broad check
+    return {kneeAngle: Math.round(kneeAngle), backAngle: Math.round(backAngle), isDown, backOk};
+  }
+
+  // calories estimate using MET
+  function caloriesEst(seconds, weightKg){
+    // assume activity = "vigorous" for resistance training ~6 MET (demo). Use 6 as default.
+    const MET = 6;
+    const mins = seconds/60;
+    const kcal = MET * 3.5 * (weightKg) / 200 * (mins*60); // NOTE: formula usually per min; we'll do simpler:
+    // simpler: kcal_per_min = MET * 3.5 * weight / 200
+    const kcal_per_min = MET * 3.5 * weightKg / 200;
+    return (kcal_per_min * mins).toFixed(2);
+  }
+
+  async function initModel(){
+    // create MoveNet detector
+    const model = poseDetection.SupportedModels.MoveNet;
+    const detectorConfig = {modelType: poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING};
+    detector = await poseDetection.createDetector(model, detectorConfig);
+  }
+
+  async function renderFrame(){
+    if(!running) return;
+    const now = Date.now();
+    if(now - lastFrameTime < fpsInterval){ rafId = requestAnimationFrame(renderFrame); return; }
+    lastFrameTime = now;
+
+    const poses = await detector.estimatePoses(video, {flipHorizontal:false});
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    ctx.drawImage(video,0,0,canvas.width,canvas.height);
+
+    if(poses && poses.length){
+      const kps = poses[0].keypoints.map(k=>({
+        x: k.x * (canvas.width / video.videoWidth),
+        y: k.y * (canvas.height / video.videoHeight),
+        score: k.score,
+        name: k.name || k.part
+      }));
+      // draw keypoints
+      kps.forEach(p => {
+        if(p.score > 0.3){
+          ctx.beginPath(); ctx.arc(p.x,p.y,6,0,2*Math.PI); ctx.fillStyle='#00ffcc'; ctx.fill();
+        }
+      });
+      // analyze
+      const res = analyzePose(kps);
+      document.getElementById('msg').innerText = `Knee: ${res.kneeAngle}°, BackAngle: ${res.backAngle}°`;
+
+      // simple squat rep logic
+      if(res.isDown && lastSquatState === 'up'){
+        lastSquatState = 'down';
+        squatStartTime = Date.now();
+      } else if(!res.isDown && lastSquatState === 'down'){
+        // completed one rep
+        lastSquatState = 'up';
+        reps += 1;
+        // decide good/bad form
+        if(res.backOk) good += 1; else bad += 1;
+        document.getElementById('reps').innerText = reps;
+        document.getElementById('good').innerText = good;
+        document.getElementById('bad').innerText = bad;
+      }
+    }
+
+    rafId = requestAnimationFrame(renderFrame);
+  }
+
+  // control buttons
+  document.getElementById('startBtn').onclick = async ()=>{
+    if(running) return;
+    running = true;
+    seconds = 0; reps = 0; good = 0; bad = 0; lastSquatState='up';
+    document.getElementById('reps').innerText = 0;
+    document.getElementById('good').innerText = 0;
+    document.getElementById('bad').innerText = 0;
+    document.getElementById('msg').innerText = 'Model loading...';
+    await initModel();
+    document.getElementById('msg').innerText = 'Model loaded — detecting...';
+    renderFrame();
+
+    // start timer
+    const timer = setInterval(()=>{
+      if(!running){ clearInterval(timer); return; }
+      seconds += 1;
+      document.getElementById('sec').innerText = seconds;
+      const weight = Number(document.getElementById('weight').value) || 60;
+      document.getElementById('cal').innerText = caloriesEst(seconds, weight);
+    }, 1000);
+  };
+
+  document.getElementById('stopBtn').onclick = async ()=>{
+  running = false;
+  if(rafId) cancelAnimationFrame(rafId);
+  document.getElementById('msg').innerText = 'Stopped';
+
+  // ✅ Summary data
+  const weight = Number(document.getElementById('weight').value) || 60;
+  const cal = document.getElementById('cal').innerText;
+  const s = seconds, r = reps, g = good, b = bad;
+  const summaryText = encodeURIComponent(
+    `Gym posture summary:\nDuration: ${s}s\nReps: ${r}\nGood form: ${g}\nBad form: ${b}\nEstimated kcal: ${cal}\nWeight: ${weight}kg\n--- Demo Hackathon`
+  );
+
+  // 👇 Fixed WhatsApp number (country code + number)
+  const phone = '+919318380075'; // yahan apna judge ka number dal do
+  const whatsappUrl = `https://api.whatsapp.com/send?phone=${phone}&text=${summaryText}`;
+
+  // ✅ Open WhatsApp with prefilled message
+  window.open(whatsappUrl, '_blank');
+
+  // ✅ Voice notification
+  const msg = new SpeechSynthesisUtterance('Summary sent successfully!');
+  window.speechSynthesis.speak(msg);
+};
+
+
+  // send summary via WhatsApp (opens WhatsApp with prefilled text)
+  document.getElementById('sendBtn').onclick = ()=>{
+    const weight = Number(document.getElementById('weight').value) || 60;
+    const cal = document.getElementById('cal').innerText;
+    const s = seconds, r = reps, g = good, b = bad;
+    const text = encodeURIComponent(
+      `Gym posture summary:\nDuration: ${s}s\nReps: ${r}\nGood form: ${g}\nBad form: ${b}\nEstimated kcal: ${cal}\n(Weight used: ${weight}kg)\n--- Demo from Hackathon`
+    );
+    // Option A: open WhatsApp web with phone number prefilled (replace PHONE with country code+number)
+    // const phone = 'PHONE'; // e.g. 9199xxxxxx
+    // const url = `https://api.whatsapp.com/send?phone=${phone}&text=${text}`;
+
+    // Option B: open WhatsApp app with message (user will choose recipient)
+    const url = `https://api.whatsapp.com/send?text=${text}`;
+    window.open(url,'_blank');
+  };
+
+  // init camera immediately
+  await setupCamera();
+})();
+</script>
+</body>
+</html>
